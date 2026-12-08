@@ -986,14 +986,55 @@ function txtHeadingTitle(line) {
 }
 function isTxtChapterHeading(line) { return txtHeadingTitle(line) !== null; }
 
+function bareTxtChapterNumber(line) {
+  const value = String(line || '').trim()
+    .replace(/^#{1,6}\s*/, '').replace(/\s*#{1,6}$/, '').trim();
+  if (!/^[0-9０-９]{1,5}$/.test(value)) return null;
+  const number = Number(value.replace(/[０-９]/g, digit =>
+    String(digit.charCodeAt(0) - 0xFF10)));
+  return Number.isFinite(number) ? number : null;
+}
+
+// Numeric-only chapters need THREE consecutive numbers with at least 80
+// UTF-16 characters between their lines. E.g. 1 -> 2 -> 1 is not a TOC.
+function validatedBareTxtHeadingLines(lines) {
+  const candidates = [];
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const number = bareTxtChapterNumber(lines[i]);
+    if (number !== null) candidates.push({line:i, number, offset});
+    else if (txtHeadingTitle(lines[i])) candidates.push({line:i, number:-1, offset});
+    else offset += lines[i].trim().length;
+  }
+  const accepted = new Set();
+  let run = [];
+  const finishRun = () => {
+    if (run.length >= 3) for (const candidate of run) accepted.add(candidate.line);
+    run = [];
+  };
+  for (const candidate of candidates) {
+    if (candidate.number < 0) {
+      finishRun();
+      continue;
+    }
+    if (run.length && (candidate.number !== run[run.length-1].number + 1 ||
+        candidate.offset - run[run.length-1].offset < 80)) finishRun();
+    run.push(candidate);
+  }
+  finishRun();
+  return accepted;
+}
+
 function splitTxtIntoChapters(text) {
   const normalized = normalizeTxtForProgress(text);
   const lines = normalized.split('\n');
+  const validBareHeadings = validatedBareTxtHeadingLines(lines);
   const headings = [];
   let cursor = 0;
   for (let i = 0; i < lines.length; i++) {
     const title = txtHeadingTitle(lines[i]);
-    if (title) headings.push({start:cursor, title});
+    if (title && (bareTxtChapterNumber(lines[i]) === null ||
+        validBareHeadings.has(i))) headings.push({start:cursor, title});
     cursor += lines[i].length + (i + 1 < lines.length ? 1 : 0);
   }
   // v45: A handful of recognized headings can hide thousands of numeric-only
@@ -4592,7 +4633,7 @@ const OFFLINE_READER_DB = "drive-novel-offline-v1";
 const OFFLINE_READER_STORE = "books";
 const TXT_PARSED_STORE = "txtChapters";
 const TXT_LAYOUT_STORE = "txtLayouts";
-const TXT_CACHE_FORMAT_VERSION = 18; // v43: unified absolute TXT offsets + normalized chapters
+const TXT_CACHE_FORMAT_VERSION = 19; // v43: unified absolute TXT offsets + normalized chapters
 const OFFLINE_BOOK_INDEX_KEY = "driveReaderOfflineBookIndexV1";
 const OFFLINE_LOCAL_STATE_KEY = "driveReaderLastLocalStateV1";
 const OFFLINE_PENDING_STATE_KEY = "driveReaderPendingSyncV1";
