@@ -995,74 +995,71 @@ function bareTxtChapterNumber(line) {
   return Number.isFinite(number) ? number : null;
 }
 
-// Numeric-only chapters need THREE consecutive numbers with at least 80
-// UTF-16 characters between their lines. E.g. 1 -> 2 -> 1 is not a TOC.
-function validatedBareTxtHeadingLines(lines) {
-  const candidates = [];
-  let offset = 0;
+// v50: Select a single chapter strategy, in priority order:
+// 1. Two or more explicit/named headings (#1. Title, 第一章, 제1화, ...).
+// 2. Otherwise strictly consecutive numeric-only headings 1,2,3,... with
+//    >=80 actual body characters between them (1,2,1 is rejected).
+// 3. Otherwise ~4000-character virtual chapters.
+// Keep these decisions identical to Android _chooseTxtHeadingStrategy().
+function txtHeadingSelection(lines) {
+  const named = [];
+  const bare = [];
+  let bodyOffset = 0;
   for (let i = 0; i < lines.length; i++) {
     const number = bareTxtChapterNumber(lines[i]);
-    if (number !== null) candidates.push({line:i, number, offset});
-    else if (txtHeadingTitle(lines[i])) candidates.push({line:i, number:-1, offset});
-    else offset += lines[i].trim().length;
-  }
-  const accepted = new Set();
-  let run = [];
-  const finishRun = () => {
-    if (run.length >= 3) for (const candidate of run) accepted.add(candidate.line);
-    run = [];
-  };
-  for (const candidate of candidates) {
-    if (candidate.number < 0) {
-      finishRun();
-      continue;
+    if (number !== null) {
+      bare.push({line:i, number, offset:bodyOffset});
+    } else {
+      const title = txtHeadingTitle(lines[i]);
+      if (title) {
+        named.push({line:i, title});
+        bare.push({line:i, number:-1, offset:bodyOffset});
+      } else bodyOffset += lines[i].trim().length;
     }
-    if (run.length && (candidate.number !== run[run.length-1].number + 1 ||
-        candidate.offset - run[run.length-1].offset < 80)) finishRun();
-    run.push(candidate);
   }
-  finishRun();
-  return accepted;
+  if (named.length >= 2) return {mode:'named', accepted:new Set(named.map(h => h.line))};
+
+  // Only accept the FIRST sequence that begins with 1. A reset/repeat
+  // before reaching 3 is a sign that the numbers belong to prose/listing.
+  const firstOne = bare.findIndex(h => h.number === 1);
+  if (firstOne >= 0) {
+    const run = [bare[firstOne]];
+    for (let i = firstOne + 1; i < bare.length; i++) {
+      const next = bare[i], prev = run[run.length - 1];
+      if (next.number !== prev.number + 1 || next.offset - prev.offset < 80) break;
+      run.push(next);
+    }
+    if (run.length >= 3) {
+      return {mode:'bare', accepted:new Set(run.map(h => h.line))};
+    }
+  }
+  return {mode:'virtual', accepted:new Set()};
 }
 
 function splitTxtIntoChapters(text) {
   const normalized = normalizeTxtForProgress(text);
   const lines = normalized.split('\n');
-  const validBareHeadings = validatedBareTxtHeadingLines(lines);
+  const selection = txtHeadingSelection(lines);
+  if (selection.mode === 'virtual') return splitTxtIntoVirtualChapters(normalized);
+
   const headings = [];
   let cursor = 0;
   for (let i = 0; i < lines.length; i++) {
-    const title = txtHeadingTitle(lines[i]);
-    if (title && (bareTxtChapterNumber(lines[i]) === null ||
-        validBareHeadings.has(i))) headings.push({start:cursor, title});
+    if (selection.accepted.has(i)) {
+      const title = selection.mode === 'bare'
+        ? String(bareTxtChapterNumber(lines[i])) : txtHeadingTitle(lines[i]);
+      if (title) headings.push({start:cursor, title});
+    }
     cursor += lines[i].length + (i + 1 < lines.length ? 1 : 0);
   }
-  // v45: A handful of recognized headings can hide thousands of numeric-only
-  // headings ("1", "2", ...). Mirror Android's fallback threshold exactly.
-  const useVirtualChapters = headings.length === 0 ||
-    (headings.length === 1 && normalized.length > VIRTUAL_TXT_CHAPTER_CHARS);
-  if (useVirtualChapters) {
-    // Android's streaming segmenter restarts its 4000-char window at each
-    // recognized heading. Mirror those boundaries so both TOCs and absolute
-    // UTF-16 offsets agree even when only some headings were detected.
-    const groupStarts = [0, ...headings.slice(1).map(h => h.start)];
-    const virtual = [];
-    for (let g = 0; g < groupStarts.length; g++) {
-      const begin = groupStarts[g];
-      const end = g + 1 < groupStarts.length ? groupStarts[g + 1] : normalized.length;
-      for (const part of splitTxtIntoVirtualChapters(normalized.slice(begin, end))) {
-        virtual.push({title:`${virtual.length + 1}장`, content:part.content,
-          startOffset:begin + part.startOffset, virtualChapter:true});
-      }
-    }
-    return virtual;
-  }
-  // Preface stays inside the FIRST actual chapter, as in Android v40+.
+  // Preserve preface/advertising text inside the first real chapter, as in
+  // Android. Absolute UTF-16 offsets remain invariant across layouts.
   const chapters = [];
   for (let i = 0; i < headings.length; i++) {
     const start = i === 0 ? 0 : headings[i].start;
-    const end = i + 1 < headings.length ? headings[i + 1].start : normalized.length;
-    chapters.push({title:headings[i].title, content:normalized.slice(start,end), startOffset:start});
+    const end = i + 1 < headings.length ? headings[i+1].start : normalized.length;
+    chapters.push({title:headings[i].title,
+      content:normalized.slice(start,end),startOffset:start});
   }
   return chapters.length ? chapters : splitTxtIntoVirtualChapters(normalized);
 }
@@ -4633,7 +4630,7 @@ const OFFLINE_READER_DB = "drive-novel-offline-v1";
 const OFFLINE_READER_STORE = "books";
 const TXT_PARSED_STORE = "txtChapters";
 const TXT_LAYOUT_STORE = "txtLayouts";
-const TXT_CACHE_FORMAT_VERSION = 19; // v43: unified absolute TXT offsets + normalized chapters
+const TXT_CACHE_FORMAT_VERSION = 20; // v43: unified absolute TXT offsets + normalized chapters
 const OFFLINE_BOOK_INDEX_KEY = "driveReaderOfflineBookIndexV1";
 const OFFLINE_LOCAL_STATE_KEY = "driveReaderLastLocalStateV1";
 const OFFLINE_PENDING_STATE_KEY = "driveReaderPendingSyncV1";
