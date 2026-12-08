@@ -886,36 +886,42 @@ async function openTxtBook(book) {
 ========================================================= */
 function decodeNovelTxtBytes(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-
-  // BOM은 인코딩의 명시적인 힌트이므로 우선 처리합니다.
-  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-    return new TextDecoder('utf-16le', {fatal: true}).decode(bytes);
-  }
-  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder('utf-16be', {fatal: true}).decode(bytes);
-  }
-
-  // fatal=true가 핵심입니다. 잘못된 UTF-8을 �로 바꾸지 않고 거부합니다.
-  // 브라우저가 지원하는 중국어 인코딩도 순서대로 시도합니다.
-  for (const encoding of ['utf-8', 'gb18030', 'gbk']) {
-    try {
-      const text = new TextDecoder(encoding, {fatal: true}).decode(bytes);
-      // 인코딩 자체가 성공해도 이미 깨져 저장된 원본은 복구할 수 없습니다.
-      return text;
-    } catch (error) {
-      console.debug('[TXT] 다른 인코딩 시도:', encoding, error.message);
-    }
-  }
-
-  // 비표준/부분 손상 파일은 우선 중국어를 최대한 살려서 보여줍니다.
-  console.warn('[TXT] 인코딩 자동 인식 실패. GB18030 대체 디코딩 사용');
-  try {
-    return new TextDecoder('gb18030').decode(bytes);
-  } catch (_) {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe)
+    return new TextDecoder('utf-16le', {fatal:true}).decode(bytes);
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff)
+    return new TextDecoder('utf-16be', {fatal:true}).decode(bytes);
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
     return new TextDecoder('utf-8').decode(bytes);
-  }
-}
 
+  try { return new TextDecoder('utf-8', {fatal:true}).decode(bytes); }
+  catch (_) { /* try Korean and Chinese legacy encodings */ }
+
+  const sample = bytes.subarray(0, Math.min(bytes.length, 256 * 1024));
+  // Match Android's bounded UTF-8 detection for mostly-correct files.
+  const utf8Probe = new TextDecoder('utf-8').decode(sample);
+  const utf8Bad = (utf8Probe.match(/\uFFFD/g) || []).length;
+  if (utf8Bad <= 2 && utf8Probe.length > 250)
+    return new TextDecoder('utf-8').decode(bytes);
+
+  // WHATWG 'euc-kr' is the Windows-949/CP949 family used by Korean TXT.
+  // The former GB18030-first code silently turned valid Hangul into Hanzi.
+  const koSample = new TextDecoder('euc-kr').decode(sample);
+  const zhSample = new TextDecoder('gb18030').decode(sample);
+  const hangulCount = s => (s.match(/[\uAC00-\uD7A3\u3130-\u318F]/g) || []).length;
+  const nonAsciiCount = s => (s.match(/[^\x00-\x7F]/g) || []).length;
+  const replacementCount = s => (s.match(/\uFFFD/g) || []).length;
+  const koTotal = Math.max(1, nonAsciiCount(koSample));
+  const zhTotal = Math.max(1, nonAsciiCount(zhSample));
+  const koShare = hangulCount(koSample) / koTotal;
+  const zhShare = hangulCount(zhSample) / zhTotal;
+  const koBad = replacementCount(koSample) / koTotal;
+  const zhBad = replacementCount(zhSample) / zhTotal;
+  if ((koShare >= 0.58 && koBad < 0.08 && koShare > zhShare + 0.25) ||
+      (zhBad > 0.10 && koBad < zhBad * 0.5 && koShare > 0.28)) {
+    return new TextDecoder('euc-kr').decode(bytes);
+  }
+  return new TextDecoder('gb18030').decode(bytes);
+}
 async function decodeNovelTxtResponse(response) {
   return decodeNovelTxtBytes(await response.arrayBuffer());
 }
@@ -965,13 +971,19 @@ function splitTxtIntoVirtualChapters(text) {
 }
 
 function txtHeadingTitle(line) {
-  const title = line.trim().replace(/^#{1,6}\s*/, '').replace(/\s*#{1,6}$/, '').trim();
+  const raw = line.trim();
+  const hadMarkdown = /^#{1,6}\s*/.test(raw);
+  const title = raw.replace(/^#{1,6}\s*/, '').replace(/\s*#{1,6}$/, '').trim();
   if (!title || title.length > 100) return null;
   if (/^第\s*[0-9０-９零〇一二三四五六七八九十百千万萬兩两]+\s*[章节章節卷巻话話回篇部][^。！？!?；;\r\n]{0,55}$/i.test(title)) return title;
   if (/^(?:Chapter\s+\d+|序章|序言|楔子|前言|终章|終章|后记|後記|番外(?:篇)?)(?:[\s：:\-—　].*)?$/i.test(title)) return title;
+  // #1. 제목 / #2 제목 / 1. 제목 / 2 / 제1화 / 1장 ...
+  if (/^(?:제\s*)?[0-9０-９]{1,5}\s*(?:장|화|편|권|부)(?:\s*[.．:：\-–—]?\s*[^\r\n]{0,90})?$/.test(title)) return title;
+  if (/^[0-9０-９]{1,5}\s*(?:[.．、:：\-–—]\s*|\s+)[^\r\n]{1,90}$/.test(title)) return title;
+  if (/^[0-9０-９]{1,5}$/.test(title)) return title;
+  if (hadMarkdown && /^[0-9０-９]{1,5}[^\d\s.．:：][^\r\n]{1,80}$/.test(title)) return title;
   return null;
 }
-
 function isTxtChapterHeading(line) { return txtHeadingTitle(line) !== null; }
 
 function splitTxtIntoChapters(text) {
@@ -984,9 +996,25 @@ function splitTxtIntoChapters(text) {
     if (title) headings.push({start:cursor, title});
     cursor += lines[i].length + (i + 1 < lines.length ? 1 : 0);
   }
-  // With zero or one title, long texts use fixed-size virtual chapters.
-  if (headings.length === 0 || (headings.length === 1 && normalized.length > VIRTUAL_TXT_CHAPTER_CHARS)) {
-    return splitTxtIntoVirtualChapters(normalized);
+  // v45: A handful of recognized headings can hide thousands of numeric-only
+  // headings ("1", "2", ...). Mirror Android's fallback threshold exactly.
+  const useVirtualChapters = headings.length === 0 ||
+    (headings.length === 1 && normalized.length > VIRTUAL_TXT_CHAPTER_CHARS);
+  if (useVirtualChapters) {
+    // Android's streaming segmenter restarts its 4000-char window at each
+    // recognized heading. Mirror those boundaries so both TOCs and absolute
+    // UTF-16 offsets agree even when only some headings were detected.
+    const groupStarts = [0, ...headings.slice(1).map(h => h.start)];
+    const virtual = [];
+    for (let g = 0; g < groupStarts.length; g++) {
+      const begin = groupStarts[g];
+      const end = g + 1 < groupStarts.length ? groupStarts[g + 1] : normalized.length;
+      for (const part of splitTxtIntoVirtualChapters(normalized.slice(begin, end))) {
+        virtual.push({title:`${virtual.length + 1}장`, content:part.content,
+          startOffset:begin + part.startOffset, virtualChapter:true});
+      }
+    }
+    return virtual;
   }
   // Preface stays inside the FIRST actual chapter, as in Android v40+.
   const chapters = [];
@@ -4195,7 +4223,7 @@ document.documentElement.dataset.readerBuild = 'v37-cloudflare-sync-errors';
   document.head.appendChild(style);
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=41").then(reg => {
+      navigator.serviceWorker.register("./sw.js?v=48").then(reg => {
         reg.update().catch(() => {});
         // 강제로 캐시를 삭제하지 않고 새 서비스 워커 활성화 후 한 번만 다시 읽습니다.
         navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -4564,7 +4592,7 @@ const OFFLINE_READER_DB = "drive-novel-offline-v1";
 const OFFLINE_READER_STORE = "books";
 const TXT_PARSED_STORE = "txtChapters";
 const TXT_LAYOUT_STORE = "txtLayouts";
-const TXT_CACHE_FORMAT_VERSION = 17; // v43: unified absolute TXT offsets + normalized chapters
+const TXT_CACHE_FORMAT_VERSION = 18; // v43: unified absolute TXT offsets + normalized chapters
 const OFFLINE_BOOK_INDEX_KEY = "driveReaderOfflineBookIndexV1";
 const OFFLINE_LOCAL_STATE_KEY = "driveReaderLastLocalStateV1";
 const OFFLINE_PENDING_STATE_KEY = "driveReaderPendingSyncV1";
