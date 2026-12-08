@@ -986,41 +986,88 @@ function txtHeadingTitle(line) {
 }
 function isTxtChapterHeading(line) { return txtHeadingTitle(line) !== null; }
 
-function bareTxtChapterNumber(line) {
-  const value = String(line || '').trim()
-    .replace(/^#{1,6}\s*/, '').replace(/\s*#{1,6}$/, '').trim();
-  if (!/^[0-9０-９]{1,5}$/.test(value)) return null;
-  const number = Number(value.replace(/[０-９]/g, digit =>
-    String(digit.charCodeAt(0) - 0xFF10)));
+function arabicTxtNumber(value) {
+  const ascii = String(value).replace(/[０-９]/g, digit =>
+    String(digit.charCodeAt(0) - 0xFF10));
+  const number = Number(ascii);
   return Number.isFinite(number) ? number : null;
 }
+function bareTxtChapterNumber(line) {
+  // '#1' is an explicit Markdown heading, not a plain-number fallback.
+  const value = String(line || '').trim();
+  return /^[0-9０-９]{1,5}$/.test(value) ? arabicTxtNumber(value) : null;
+}
 
-// v50: Select a single chapter strategy, in priority order:
-// 1. Two or more explicit/named headings (#1. Title, 第一章, 제1화, ...).
-// 2. Otherwise strictly consecutive numeric-only headings 1,2,3,... with
-//    >=80 actual body characters between them (1,2,1 is rejected).
-// 3. Otherwise ~4000-character virtual chapters.
-// Keep these decisions identical to Android _chooseTxtHeadingStrategy().
+// v51: Lock the entire book to the FIRST credible chapter-marker style.
+// '#1. Title' is different from '1. Skill Name', even though both have digits.
+function explicitTxtHeading(line, index, bodyOffset) {
+  // An unmarked '1' is only eligible for the strict numeric fallback.
+  if (bareTxtChapterNumber(line) !== null) return null;
+  const title = txtHeadingTitle(line);
+  if (!title) return null;
+  const prefixMatch = String(line || '').trim().match(/^(#{1,6})\s*/);
+  const prefix = prefixMatch ? `hash${prefixMatch[1].length}` : 'plain';
+  let family = null, number = null, match;
+  if ((match = title.match(/^第\s*([0-9０-９零〇一二三四五六七八九十百千万萬兩两]+)\s*([章节章節卷巻话話回篇部])/))) {
+    family = `chinese:${match[2]}`;
+    if (/^[0-9０-９]+$/.test(match[1])) number = arabicTxtNumber(match[1]);
+  } else if ((match = title.match(/^(제\s*)?([0-9０-９]{1,5})\s*(장|화|편|권|부)/))) {
+    family = `korean:${match[1] ? 'je' : 'noje'}:${match[3]}`;
+    number = arabicTxtNumber(match[2]);
+  } else if ((match = title.match(/^Chapter\s+([0-9]+)\b/i))) {
+    family = 'english:chapter';
+    number = Number(match[1]);
+  } else if ((match = title.match(/^([0-9０-９]{1,5})(?:\s*[.．、:：\-–—]\s*|\s+|$)/))) {
+    family = 'numbered';
+    number = arabicTxtNumber(match[1]);
+  } else if (/^(?:序章|序言|楔子|前言|终章|終章|后记|後記|番外(?:篇)?)(?:\s|$)/.test(title)) {
+    family = 'special';
+  } else if (prefixMatch && (match = title.match(/^([0-9０-９]{1,5})[^\d\s.．:：][^\r\n]{1,80}$/))) {
+    family = 'numbered';
+    number = arabicTxtNumber(match[1]);
+  }
+  return family ? {line:index, title, style:`${prefix}:${family}`, number, offset:bodyOffset} : null;
+}
+
 function txtHeadingSelection(lines) {
-  const named = [];
-  const bare = [];
+  const styles = new Map(), bare = [];
   let bodyOffset = 0;
   for (let i = 0; i < lines.length; i++) {
-    const number = bareTxtChapterNumber(lines[i]);
-    if (number !== null) {
-      bare.push({line:i, number, offset:bodyOffset});
+    const explicit = explicitTxtHeading(lines[i], i, bodyOffset);
+    if (explicit) {
+      if (!styles.has(explicit.style)) styles.set(explicit.style, []);
+      styles.get(explicit.style).push(explicit);
+      bare.push({line:i, number:-1, offset:bodyOffset});
     } else {
-      const title = txtHeadingTitle(lines[i]);
-      if (title) {
-        named.push({line:i, title});
-        bare.push({line:i, number:-1, offset:bodyOffset});
-      } else bodyOffset += lines[i].trim().length;
+      const number = bareTxtChapterNumber(lines[i]);
+      if (number !== null) bare.push({line:i, number, offset:bodyOffset});
+      else bodyOffset += lines[i].trim().length;
     }
   }
-  if (named.length >= 2) return {mode:'named', accepted:new Set(named.map(h => h.line))};
 
-  // Only accept the FIRST sequence that begins with 1. A reset/repeat
-  // before reaching 3 is a sign that the numbers belong to prose/listing.
+  let chosen = null;
+  for (const group of styles.values()) {
+    const plainNumbered = group[0].style === 'plain:numbered';
+    const selected = [];
+    for (const item of group) {
+      const prev = selected[selected.length - 1];
+      if (prev) {
+        if (item.number !== null && prev.number !== null &&
+            item.number <= prev.number) continue;
+        if (plainNumbered && item.offset - prev.offset < 80) continue;
+      }
+      selected.push(item);
+    }
+    if (selected.length < (plainNumbered ? 3 : 2)) continue;
+    const special = selected[0].style.endsWith(':special');
+    const chosenSpecial = chosen ? chosen[0].style.endsWith(':special') : false;
+    if (!chosen || (chosenSpecial && !special) ||
+        (special === chosenSpecial && selected[0].line < chosen[0].line)) {
+      chosen = selected;
+    }
+  }
+  if (chosen) return {mode:'explicit', accepted:new Set(chosen.map(h => h.line))};
+
   const firstOne = bare.findIndex(h => h.number === 1);
   if (firstOne >= 0) {
     const run = [bare[firstOne]];
@@ -1029,9 +1076,8 @@ function txtHeadingSelection(lines) {
       if (next.number !== prev.number + 1 || next.offset - prev.offset < 80) break;
       run.push(next);
     }
-    if (run.length >= 3) {
+    if (run.length >= 3)
       return {mode:'bare', accepted:new Set(run.map(h => h.line))};
-    }
   }
   return {mode:'virtual', accepted:new Set()};
 }
@@ -4261,7 +4307,7 @@ document.documentElement.dataset.readerBuild = 'v37-cloudflare-sync-errors';
   document.head.appendChild(style);
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=48").then(reg => {
+      navigator.serviceWorker.register("./sw.js?v=51").then(reg => {
         reg.update().catch(() => {});
         // 강제로 캐시를 삭제하지 않고 새 서비스 워커 활성화 후 한 번만 다시 읽습니다.
         navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -4630,7 +4676,7 @@ const OFFLINE_READER_DB = "drive-novel-offline-v1";
 const OFFLINE_READER_STORE = "books";
 const TXT_PARSED_STORE = "txtChapters";
 const TXT_LAYOUT_STORE = "txtLayouts";
-const TXT_CACHE_FORMAT_VERSION = 20; // v43: unified absolute TXT offsets + normalized chapters
+const TXT_CACHE_FORMAT_VERSION = 21; // v43: unified absolute TXT offsets + normalized chapters
 const OFFLINE_BOOK_INDEX_KEY = "driveReaderOfflineBookIndexV1";
 const OFFLINE_LOCAL_STATE_KEY = "driveReaderLastLocalStateV1";
 const OFFLINE_PENDING_STATE_KEY = "driveReaderPendingSyncV1";
