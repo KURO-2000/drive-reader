@@ -970,116 +970,148 @@ function splitTxtIntoVirtualChapters(text) {
   return chapters;
 }
 
-function txtHeadingTitle(line) {
-  const raw = line.trim();
-  const hadMarkdown = /^#{1,6}\s*/.test(raw);
+// v55: recognize complete chapter titles including '?' '!' Chinese punctuation.
+// Chapter format is locked per novel; a numbered paragraph cannot split a
+// novel whose chapters are e.g. '#1' / '#2' or '第1章' / '第2章'.
+const TXT_HEADING_MAX_CHARS = 220;
+const TXT_NUMBERED_MIN_BODY_CHARS = 80;
+
+function arabicTxtNumber(value) {
+  const ascii = String(value).replace(/[０-９]/g,
+    digit => String(digit.charCodeAt(0) - 0xFF10));
+  return /^[0-9]{1,7}$/.test(ascii) ? Number(ascii) : null;
+}
+
+function chineseTxtNumber(value) {
+  const direct = arabicTxtNumber(value);
+  if (direct !== null) return direct;
+  const digits = {零:0,〇:0,一:1,二:2,兩:2,两:2,三:3,四:4,五:5,六:6,七:7,八:8,九:9};
+  const units = {十:10,百:100,千:1000,万:10000,萬:10000};
+  let total = 0, subtotal = 0, digit = 0;
+  for (const ch of String(value)) {
+    if (Object.prototype.hasOwnProperty.call(digits,ch)) {
+      digit = digits[ch];
+    } else if (Object.prototype.hasOwnProperty.call(units,ch)) {
+      const unit = units[ch];
+      if (unit >= 10000) {
+        total += (subtotal + digit || 1) * unit;
+        subtotal = 0; digit = 0;
+      } else {
+        subtotal += (digit || 1) * unit;
+        digit = 0;
+      }
+    } else {
+      return null;
+    }
+  }
+  return total + subtotal + digit;
+}
+
+function bareTxtChapterNumber(line) {
+  // A number with no heading mark is only a last-resort fallback.
+  const raw = String(line || '').trim();
+  return /^[0-9０-９]{1,5}$/.test(raw) ? arabicTxtNumber(raw) : null;
+}
+
+function explicitTxtHeading(line, index = 0, bodyOffset = 0) {
+  const raw = String(line || '').trim();
+  if (!raw || raw.length > TXT_HEADING_MAX_CHARS + 12) return null;
+  if (bareTxtChapterNumber(raw) !== null) return null;
+  const prefixMatch = raw.match(/^(#{1,6})\s*/);
+  const prefix = prefixMatch ? `hash${prefixMatch[1].length}` : 'plain';
   const title = raw.replace(/^#{1,6}\s*/, '').replace(/\s*#{1,6}$/, '').trim();
-  if (!title || title.length > 100) return null;
-  if (/^第\s*[0-9０-９零〇一二三四五六七八九十百千万萬兩两]+\s*[章节章節卷巻话話回篇部][^。！？!?；;\r\n]{0,55}$/i.test(title)) return title;
-  if (/^(?:Chapter\s+\d+|序章|序言|楔子|前言|终章|終章|后记|後記|番外(?:篇)?)(?:[\s：:\-—　].*)?$/i.test(title)) return title;
-  // #1. 제목 / #2 제목 / 1. 제목 / 2 / 제1화 / 1장 ...
-  if (/^(?:제\s*)?[0-9０-９]{1,5}\s*(?:장|화|편|권|부)(?:\s*[.．:：\-–—]?\s*[^\r\n]{0,90})?$/.test(title)) return title;
-  if (/^[0-9０-９]{1,5}\s*(?:[.．、:：\-–—]\s*|\s+)[^\r\n]{1,90}$/.test(title)) return title;
-  if (/^[0-9０-９]{1,5}$/.test(title)) return title;
-  if (hadMarkdown && /^[0-9０-９]{1,5}[^\d\s.．:：][^\r\n]{1,80}$/.test(title)) return title;
-  return null;
+  if (!title || title.length > TXT_HEADING_MAX_CHARS) return null;
+
+  let m, style = '', number = null;
+  // Chinese: punctuation, quotes and parentheses are legal in a chapter title.
+  // Also accept '正文 第18章 ...' while locking the chapter marker itself.
+  if ((m = title.match(/^(?:正文\s*)?第\s*([0-9０-９零〇一二三四五六七八九十百千万萬兩两]+)\s*(章節|章节|章|節|话|話|卷|巻|回|篇|部)(?:\s*[^\r\n]{0,180})?$/))) {
+    number = chineseTxtNumber(m[1]);
+    style = `${prefix}:chinese:${m[2]}`;
+  } else if ((m = title.match(/^(제\s*)?([0-9０-９]{1,6})\s*(장|화|편|권|부)(?:\s*[^\r\n]{0,180})?$/))) {
+    number = arabicTxtNumber(m[2]);
+    style = `${prefix}:korean:${m[1] ? 'je' : 'noje'}:${m[3]}`;
+  } else if ((m = title.match(/^Chapter\s+([0-9０-９]{1,6})(?:\s*[^\r\n]{0,180})?$/i))) {
+    number = arabicTxtNumber(m[1]);
+    style = `${prefix}:english:chapter`;
+  } else if ((m = title.match(/^([0-9０-９]{1,6})(?:\s*[.．、:：\-–—]\s*|\s+)([^\r\n]{1,180})$/))) {
+    number = arabicTxtNumber(m[1]);
+    style = `${prefix}:numbered`;
+  } else if (prefixMatch && (m = title.match(/^([0-9０-９]{1,6})$/))) {
+    number = arabicTxtNumber(m[1]);
+    style = `${prefix}:numbered`;
+  } else if (prefixMatch && (m = title.match(/^([0-9０-９]{1,6})[^\d\s.．:：][^\r\n]{1,160}$/))) {
+    number = arabicTxtNumber(m[1]);
+    style = `${prefix}:numbered`;
+  } else if (/^(?:序章|序言|楔子|前言|终章|終章|后记|後記|番外(?:篇)?)(?:\s|$)/.test(title)) {
+    style = `${prefix}:special`;
+  } else {
+    return null;
+  }
+  return {line:index, title, style, number, offset:bodyOffset};
+}
+
+function txtHeadingTitle(line) {
+  return explicitTxtHeading(line)?.title || null;
 }
 function isTxtChapterHeading(line) { return txtHeadingTitle(line) !== null; }
 
-function arabicTxtNumber(value) {
-  const ascii = String(value).replace(/[０-９]/g, digit =>
-    String(digit.charCodeAt(0) - 0xFF10));
-  const number = Number(ascii);
-  return Number.isFinite(number) ? number : null;
-}
-function bareTxtChapterNumber(line) {
-  // '#1' is an explicit Markdown heading, not a plain-number fallback.
-  const value = String(line || '').trim();
-  return /^[0-9０-９]{1,5}$/.test(value) ? arabicTxtNumber(value) : null;
-}
-
-// v51: Lock the entire book to the FIRST credible chapter-marker style.
-// '#1. Title' is different from '1. Skill Name', even though both have digits.
-function explicitTxtHeading(line, index, bodyOffset) {
-  // An unmarked '1' is only eligible for the strict numeric fallback.
-  if (bareTxtChapterNumber(line) !== null) return null;
-  const title = txtHeadingTitle(line);
-  if (!title) return null;
-  const prefixMatch = String(line || '').trim().match(/^(#{1,6})\s*/);
-  const prefix = prefixMatch ? `hash${prefixMatch[1].length}` : 'plain';
-  let family = null, number = null, match;
-  if ((match = title.match(/^第\s*([0-9０-９零〇一二三四五六七八九十百千万萬兩两]+)\s*([章节章節卷巻话話回篇部])/))) {
-    family = `chinese:${match[2]}`;
-    if (/^[0-9０-９]+$/.test(match[1])) number = arabicTxtNumber(match[1]);
-  } else if ((match = title.match(/^(제\s*)?([0-9０-９]{1,5})\s*(장|화|편|권|부)/))) {
-    family = `korean:${match[1] ? 'je' : 'noje'}:${match[3]}`;
-    number = arabicTxtNumber(match[2]);
-  } else if ((match = title.match(/^Chapter\s+([0-9]+)\b/i))) {
-    family = 'english:chapter';
-    number = Number(match[1]);
-  } else if ((match = title.match(/^([0-9０-９]{1,5})(?:\s*[.．、:：\-–—]\s*|\s+|$)/))) {
-    family = 'numbered';
-    number = arabicTxtNumber(match[1]);
-  } else if (/^(?:序章|序言|楔子|前言|终章|終章|后记|後記|番外(?:篇)?)(?:\s|$)/.test(title)) {
-    family = 'special';
-  } else if (prefixMatch && (match = title.match(/^([0-9０-９]{1,5})[^\d\s.．:：][^\r\n]{1,80}$/))) {
-    family = 'numbered';
-    number = arabicTxtNumber(match[1]);
-  }
-  return family ? {line:index, title, style:`${prefix}:${family}`, number, offset:bodyOffset} : null;
-}
-
 function txtHeadingSelection(lines) {
-  const styles = new Map(), bare = [];
-  let bodyOffset = 0;
+  const groups = new Map();
+  const bare = [];
+  let bodyCount = 0;
   for (let i = 0; i < lines.length; i++) {
-    const explicit = explicitTxtHeading(lines[i], i, bodyOffset);
-    if (explicit) {
-      if (!styles.has(explicit.style)) styles.set(explicit.style, []);
-      styles.get(explicit.style).push(explicit);
-      bare.push({line:i, number:-1, offset:bodyOffset});
+    const candidate = explicitTxtHeading(lines[i], i, bodyCount);
+    if (candidate) {
+      if (!groups.has(candidate.style)) groups.set(candidate.style, []);
+      groups.get(candidate.style).push(candidate);
+      bare.push({line:i, number:-1, offset:bodyCount});
     } else {
-      const number = bareTxtChapterNumber(lines[i]);
-      if (number !== null) bare.push({line:i, number, offset:bodyOffset});
-      else bodyOffset += lines[i].trim().length;
+      const num = bareTxtChapterNumber(lines[i]);
+      if (num !== null) bare.push({line:i, number:num, offset:bodyCount});
+      else bodyCount += lines[i].trim().length;
     }
   }
-
   let chosen = null;
-  for (const group of styles.values()) {
+  for (const group of groups.values()) {
     const plainNumbered = group[0].style === 'plain:numbered';
-    const selected = [];
-    for (const item of group) {
-      const prev = selected[selected.length - 1];
-      if (prev) {
-        if (item.number !== null && prev.number !== null &&
-            item.number <= prev.number) continue;
-        if (plainNumbered && item.offset - prev.offset < 80) continue;
-      }
-      selected.push(item);
+    const confirmed = [];
+    for (const cand of group) {
+      const prior = confirmed[confirmed.length - 1];
+      if (prior && cand.number !== null && prior.number !== null &&
+          cand.number <= prior.number) continue;
+      if (prior && plainNumbered &&
+          cand.offset - prior.offset < TXT_NUMBERED_MIN_BODY_CHARS) continue;
+      confirmed.push(cand);
     }
-    if (selected.length < (plainNumbered ? 3 : 2)) continue;
-    const special = selected[0].style.endsWith(':special');
-    const chosenSpecial = chosen ? chosen[0].style.endsWith(':special') : false;
-    if (!chosen || (chosenSpecial && !special) ||
-        (special === chosenSpecial && selected[0].line < chosen[0].line)) {
-      chosen = selected;
+    if (confirmed.length < (plainNumbered ? 3 : 2)) continue;
+    // Named chapters beat unmarked numbered prose; same style for the whole book.
+    const strong = !confirmed[0].style.endsWith(':special') && !plainNumbered;
+    const previousStrong = chosen &&
+      !chosen[0].style.endsWith(':special') && chosen[0].style !== 'plain:numbered';
+    if (!chosen || (strong && !previousStrong) ||
+        (strong === previousStrong && confirmed[0].line < chosen[0].line)) {
+      chosen = confirmed;
     }
   }
-  if (chosen) return {mode:'explicit', accepted:new Set(chosen.map(h => h.line))};
+  if (chosen) return {mode:'explicit', accepted:new Map(chosen.map(c => [c.line,c]))};
 
-  const firstOne = bare.findIndex(h => h.number === 1);
-  if (firstOne >= 0) {
-    const run = [bare[firstOne]];
-    for (let i = firstOne + 1; i < bare.length; i++) {
-      const next = bare[i], prev = run[run.length - 1];
-      if (next.number !== prev.number + 1 || next.offset - prev.offset < 80) break;
-      run.push(next);
+  // Bare 1,2,3 only when there is no reliable explicit style.
+  const first = bare.findIndex(b => b.number === 1);
+  if (first >= 0) {
+    const sequence = [bare[first]];
+    for (let i = first + 1; i < bare.length; i++) {
+      const cand = bare[i], prior = sequence[sequence.length - 1];
+      if (cand.number !== prior.number + 1 ||
+          cand.offset - prior.offset < TXT_NUMBERED_MIN_BODY_CHARS) break;
+      sequence.push(cand);
     }
-    if (run.length >= 3)
-      return {mode:'bare', accepted:new Set(run.map(h => h.line))};
+    if (sequence.length >= 3) {
+      return {mode:'bare',accepted:new Map(sequence.map(c=>[
+        c.line, {...c,title:String(c.number)}]))};
+    }
   }
-  return {mode:'virtual', accepted:new Set()};
+  return {mode:'virtual', accepted:new Map()};
 }
 
 function splitTxtIntoChapters(text) {
@@ -1088,24 +1120,20 @@ function splitTxtIntoChapters(text) {
   const selection = txtHeadingSelection(lines);
   if (selection.mode === 'virtual') return splitTxtIntoVirtualChapters(normalized);
 
-  const headings = [];
+  const headers = [];
   let cursor = 0;
   for (let i = 0; i < lines.length; i++) {
-    if (selection.accepted.has(i)) {
-      const title = selection.mode === 'bare'
-        ? String(bareTxtChapterNumber(lines[i])) : txtHeadingTitle(lines[i]);
-      if (title) headings.push({start:cursor, title});
-    }
-    cursor += lines[i].length + (i + 1 < lines.length ? 1 : 0);
+    const item = selection.accepted.get(i);
+    if (item) headers.push({start:cursor,title:item.title});
+    cursor += lines[i].length + (i < lines.length - 1 ? 1 : 0);
   }
-  // Preserve preface/advertising text inside the first real chapter, as in
-  // Android. Absolute UTF-16 offsets remain invariant across layouts.
   const chapters = [];
-  for (let i = 0; i < headings.length; i++) {
-    const start = i === 0 ? 0 : headings[i].start;
-    const end = i + 1 < headings.length ? headings[i+1].start : normalized.length;
-    chapters.push({title:headings[i].title,
-      content:normalized.slice(start,end),startOffset:start});
+  for (let i = 0; i < headers.length; i++) {
+    // Keep introductory text and original UTF-16 offsets exactly unchanged.
+    const start = i === 0 ? 0 : headers[i].start;
+    const end = i + 1 < headers.length ? headers[i + 1].start : normalized.length;
+    chapters.push({title:headers[i].title, content:normalized.slice(start,end),
+      startOffset:start});
   }
   return chapters.length ? chapters : splitTxtIntoVirtualChapters(normalized);
 }
@@ -4307,12 +4335,12 @@ document.documentElement.dataset.readerBuild = 'v37-cloudflare-sync-errors';
   document.head.appendChild(style);
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=51").then(reg => {
+      navigator.serviceWorker.register("./sw.js?v=55").then(reg => {
         reg.update().catch(() => {});
         // 강제로 캐시를 삭제하지 않고 새 서비스 워커 활성화 후 한 번만 다시 읽습니다.
         navigator.serviceWorker.addEventListener('controllerchange', () => {
-          if (sessionStorage.getItem('reader-v41-virtual-toc-done') !== '1') {
-            sessionStorage.setItem('reader-v41-virtual-toc-done','1');
+          if (sessionStorage.getItem('reader-v55-toc-reloaded') !== '1') {
+            sessionStorage.setItem('reader-v55-toc-reloaded','1');
             location.reload();
           }
         });
@@ -4676,7 +4704,7 @@ const OFFLINE_READER_DB = "drive-novel-offline-v1";
 const OFFLINE_READER_STORE = "books";
 const TXT_PARSED_STORE = "txtChapters";
 const TXT_LAYOUT_STORE = "txtLayouts";
-const TXT_CACHE_FORMAT_VERSION = 21; // v43: unified absolute TXT offsets + normalized chapters
+const TXT_CACHE_FORMAT_VERSION = 22; // v43: unified absolute TXT offsets + normalized chapters
 const OFFLINE_BOOK_INDEX_KEY = "driveReaderOfflineBookIndexV1";
 const OFFLINE_LOCAL_STATE_KEY = "driveReaderLastLocalStateV1";
 const OFFLINE_PENDING_STATE_KEY = "driveReaderPendingSyncV1";
