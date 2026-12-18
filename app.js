@@ -1078,8 +1078,11 @@ function txtHeadingSelection(lines) {
     const confirmed = [];
     for (const cand of group) {
       const prior = confirmed[confirmed.length - 1];
-      if (prior && cand.number !== null && prior.number !== null &&
-          cand.number <= prior.number) continue;
+      // v56: Do NOT enforce increasing chapter numbers across the whole book.
+      // Multi-volume novels can restart: 第1章, 第2章, 第3章, 第1章, 第2章.
+      // The chosen heading STYLE is what identifies chapters; numbers can reset.
+      // Unmarked "1. Text" candidates still need enough prose between them
+      // so a short numbered list cannot masquerade as a table of contents.
       if (prior && plainNumbered &&
           cand.offset - prior.offset < TXT_NUMBERED_MIN_BODY_CHARS) continue;
       confirmed.push(cand);
@@ -1097,16 +1100,22 @@ function txtHeadingSelection(lines) {
   if (chosen) return {mode:'explicit', accepted:new Map(chosen.map(c => [c.line,c]))};
 
   // Bare 1,2,3 only when there is no reliable explicit style.
+  // v56: A confirmed run 1→2→3 may later restart at 1 (new volume).
+  // Before reaching 3, an interrupted 1→2→1 is still NOT credible.
   const first = bare.findIndex(b => b.number === 1);
   if (first >= 0) {
     const sequence = [bare[first]];
+    let established = false;
     for (let i = first + 1; i < bare.length; i++) {
       const cand = bare[i], prior = sequence[sequence.length - 1];
-      if (cand.number !== prior.number + 1 ||
-          cand.offset - prior.offset < TXT_NUMBERED_MIN_BODY_CHARS) break;
+      if (cand.offset - prior.offset < TXT_NUMBERED_MIN_BODY_CHARS) break;
+      const ascending = cand.number === prior.number + 1;
+      const volumeRestart = established && cand.number === 1;
+      if (!ascending && !volumeRestart) break;
       sequence.push(cand);
+      if (sequence.length >= 3) established = true;
     }
-    if (sequence.length >= 3) {
+    if (established) {
       return {mode:'bare',accepted:new Map(sequence.map(c=>[
         c.line, {...c,title:String(c.number)}]))};
     }
@@ -4335,12 +4344,12 @@ document.documentElement.dataset.readerBuild = 'v37-cloudflare-sync-errors';
   document.head.appendChild(style);
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=55").then(reg => {
+      navigator.serviceWorker.register("./sw.js?v=56").then(reg => {
         reg.update().catch(() => {});
         // 강제로 캐시를 삭제하지 않고 새 서비스 워커 활성화 후 한 번만 다시 읽습니다.
         navigator.serviceWorker.addEventListener('controllerchange', () => {
-          if (sessionStorage.getItem('reader-v55-toc-reloaded') !== '1') {
-            sessionStorage.setItem('reader-v55-toc-reloaded','1');
+          if (sessionStorage.getItem('reader-v56-volume-reset-done') !== '1') {
+            sessionStorage.setItem('reader-v56-volume-reset-done','1');
             location.reload();
           }
         });
@@ -4704,7 +4713,7 @@ const OFFLINE_READER_DB = "drive-novel-offline-v1";
 const OFFLINE_READER_STORE = "books";
 const TXT_PARSED_STORE = "txtChapters";
 const TXT_LAYOUT_STORE = "txtLayouts";
-const TXT_CACHE_FORMAT_VERSION = 22; // v43: unified absolute TXT offsets + normalized chapters
+const TXT_CACHE_FORMAT_VERSION = 23; // v43: unified absolute TXT offsets + normalized chapters
 const OFFLINE_BOOK_INDEX_KEY = "driveReaderOfflineBookIndexV1";
 const OFFLINE_LOCAL_STATE_KEY = "driveReaderLastLocalStateV1";
 const OFFLINE_PENDING_STATE_KEY = "driveReaderPendingSyncV1";
