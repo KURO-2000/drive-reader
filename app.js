@@ -6,6 +6,186 @@ const WORKER_API_URL = 'https://kuro-reader-api.piaojiaolin.workers.dev';
 const readerApi = new KuroWorkerClient(WORKER_API_URL);
 const LIBRARY_FOLDER_NAME = 'Novel Reader Library';
 
+
+// v57 (web only): persist Ctrl+G disguise through F5/reloads and browser restarts.
+// Install the opaque mask immediately, before async library/book restoration.
+// Never include the active book title or content in persistent disguise state.
+const WEB_DISGUISE_STORAGE_KEY = 'kuro-reader-web-disguise-v1';
+// Shared across all browsers paired with the same Cloudflare Worker.
+// Stored in the EXISTING D1 web settings payload, so no Worker schema change.
+const WEB_DISGUISE_SYNC_KEY = 'kuro-reader-web-disguise-shared-v1';
+const WEB_DISGUISE_REMOTE_FIELD = '__kuroWebDisguise';
+const WEB_DISGUISE_POLL_MS = 4000;
+function readWebDisguiseState() {
+  try {
+    const raw = localStorage.getItem(WEB_DISGUISE_SYNC_KEY);
+    if (raw) {
+      const value = JSON.parse(raw);
+      if (typeof value.active === 'boolean') return value.active;
+    }
+    return localStorage.getItem(WEB_DISGUISE_STORAGE_KEY) === '1';
+  } catch (_) {
+    try { return localStorage.getItem(WEB_DISGUISE_STORAGE_KEY) === '1'; }
+    catch (_) { return false; }
+  }
+}
+function writeWebDisguiseState(active) {
+  try {
+    if (active) localStorage.setItem(WEB_DISGUISE_STORAGE_KEY, '1');
+    else localStorage.removeItem(WEB_DISGUISE_STORAGE_KEY);
+  } catch (_) { /* preserve in-memory Ctrl+G behaviour */ }
+}
+// A timestamp protects newer Ctrl+G actions from stale settings writes.
+// `pending` means the action is still waiting for Cloudflare confirmation.
+function readWebDisguiseLocalRecord() {
+  try {
+    const raw = localStorage.getItem(WEB_DISGUISE_SYNC_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed.active === 'boolean') {
+        return {active:parsed.active, updatedAt:Math.max(0,Number(parsed.updatedAt)||0),
+          pending:!!parsed.pending};
+      }
+    }
+  } catch (_) { /* localStorage may be blocked */ }
+  return {active:readWebDisguiseState(), updatedAt:0, pending:false};
+}
+let webDisguiseLocalRecord = readWebDisguiseLocalRecord();
+function storeWebDisguiseLocalRecord(record) {
+  webDisguiseLocalRecord = {active:!!record.active,
+    updatedAt:Math.max(0,Number(record.updatedAt)||0), pending:!!record.pending};
+  try {
+    localStorage.setItem(WEB_DISGUISE_SYNC_KEY, JSON.stringify(webDisguiseLocalRecord));
+  } catch (_) { /* keep working in memory */ }
+  writeWebDisguiseState(webDisguiseLocalRecord.active);
+}
+function readCloudWebDisguise(settings) {
+  const value = settings?.[WEB_DISGUISE_REMOTE_FIELD];
+  if (!value || typeof value.active !== 'boolean' ||
+      !Number.isFinite(Number(value.updatedAt)) || Number(value.updatedAt) <= 0)
+    return null;
+  return {active:value.active, updatedAt:Number(value.updatedAt)};
+}
+function observeCloudWebDisguise(settings) {
+  const remote = readCloudWebDisguise(settings);
+  if (!remote) {
+    // On first v58 upgrade, migrate an already-hidden v57 browser only if
+    // the shared cloud state has never been initialized. Never publish the
+    // default `false` from a new PC over another PC's actual choice.
+    if (webDisguiseLocalRecord.active && !webDisguiseLocalRecord.updatedAt) {
+      storeWebDisguiseLocalRecord({active:true,updatedAt:Date.now(),pending:true});
+    } else if (webDisguiseLocalRecord.updatedAt && !webDisguiseLocalRecord.pending) {
+      // Older web versions could overwrite the full settings JSON and remove
+      // the shared field. Recover the last confirmed cross-PC choice.
+      storeWebDisguiseLocalRecord({...webDisguiseLocalRecord,pending:true});
+    }
+    return;
+  }
+  const local = webDisguiseLocalRecord;
+  if (local.updatedAt > remote.updatedAt) {
+    if (!local.pending) storeWebDisguiseLocalRecord({...local,pending:true});
+    return; // locally newer action will be republished, not reversed
+  }
+  storeWebDisguiseLocalRecord({...remote,pending:false});
+  if (typeof setDisguiseMode === 'function' && disguiseMode !== remote.active) {
+    setDisguiseMode(remote.active,{persist:false});
+    if (remote.active) clearAutoDisguiseTimer();
+    else resetAutoDisguiseTimer();
+  }
+}
+
+// All website settings writes use one queue in this tab. Before each write,
+// read the newest shared state so ordinary font/theme saves cannot undo it.
+let webSettingsWriteQueue = Promise.resolve();
+function queuedWebSettingsWrite(task) {
+  const operation = webSettingsWriteQueue.then(task,task);
+  webSettingsWriteQueue = operation.catch(() => {});
+  return operation;
+}
+async function saveWebSettingsPreservingDisguise(settings, lastOpenedBookId,
+    {disguiseOnly=false}={}) {
+  return queuedWebSettingsWrite(async () => {
+    const remote = await readerApi.getSettings('web');
+    observeCloudWebDisguise(remote.settings);
+    const serverDisguise = readCloudWebDisguise(remote.settings);
+    const local = webDisguiseLocalRecord;
+    // When applying Ctrl+G, do not also overwrite font, theme, or last book.
+    // When saving normal preferences, keep any fields unknown to this client.
+    const merged = disguiseOnly ? {...(remote.settings||readerState.settings)}
+      : {...(remote.settings||{}),...settings};
+    const latest = local.updatedAt > (serverDisguise?.updatedAt||0)
+      ? {active:local.active,updatedAt:local.updatedAt}
+      : serverDisguise;
+    if (latest) merged[WEB_DISGUISE_REMOTE_FIELD] = latest;
+    if (disguiseOnly && !local.pending) return true;
+    await readerApi.saveSettings('web',merged,
+      disguiseOnly ? (Object.prototype.hasOwnProperty.call(remote,'lastOpenedBookId')
+        ? remote.lastOpenedBookId : readerState.lastOpenedBookId)
+        : lastOpenedBookId);
+    if (latest) {
+      // A second local key press may have happened while the HTTP call ran.
+      if (webDisguiseLocalRecord.updatedAt === latest.updatedAt &&
+          webDisguiseLocalRecord.active === latest.active)
+        storeWebDisguiseLocalRecord({...latest,pending:false});
+      readerState.settings[WEB_DISGUISE_REMOTE_FIELD] = latest;
+    }
+    return true;
+  });
+}
+let sharedDisguisePublishPromise = null;
+async function publishWebDisguise() {
+  if (!navigator.onLine || !readerApi.token || !webDisguiseLocalRecord.pending) return false;
+  if (sharedDisguisePublishPromise) return sharedDisguisePublishPromise;
+  const operation = saveWebSettingsPreservingDisguise(null,null,{disguiseOnly:true})
+    .catch(error => {console.warn('Ctrl+G 공유 상태 저장 재시도 예정',error);return false;});
+  sharedDisguisePublishPromise = operation;
+  try {return await operation;}
+  finally {if (sharedDisguisePublishPromise===operation) sharedDisguisePublishPromise=null;}
+}
+let sharedDisguiseRefreshPromise = null;
+async function refreshSharedWebDisguise() {
+  if (!navigator.onLine || !readerApi.token) return false;
+  if (sharedDisguiseRefreshPromise) return sharedDisguiseRefreshPromise;
+  const operation = (async()=>{
+    try {
+      const remote = await readerApi.getSettings('web');
+      observeCloudWebDisguise(remote.settings);
+      if (webDisguiseLocalRecord.pending) await publishWebDisguise();
+      return true;
+    } catch(error) {
+      console.warn('Ctrl+G 공유 상태 확인 실패 · 로컬 상태 유지',error);
+      return false;
+    }
+  })();
+  sharedDisguiseRefreshPromise = operation;
+  try {return await operation;}
+  finally {if(sharedDisguiseRefreshPromise===operation)sharedDisguiseRefreshPromise=null;}
+}
+function recordWebDisguiseUserAction(active) {
+  const timestamp = Math.max(Date.now(), webDisguiseLocalRecord.updatedAt + 1);
+  storeWebDisguiseLocalRecord({active,updatedAt:timestamp,pending:true});
+  if (typeof readerState !== 'undefined') {
+    readerState.settings[WEB_DISGUISE_REMOTE_FIELD] = {active,updatedAt:timestamp};
+  }
+  void publishWebDisguise();
+}
+
+const WEB_DISGUISE_ORIGINAL_TITLE = document.title;
+const WEB_DISGUISE_AT_START = readWebDisguiseState();
+if (WEB_DISGUISE_AT_START) {
+  const startupMask = document.createElement('div');
+  startupMask.id = 'disguiseOverlay';
+  startupMask.setAttribute('aria-hidden', 'true');
+  Object.assign(startupMask.style, {
+    position: 'fixed', inset: '0', width: '100vw', height: '100vh',
+    background: '#000000', zIndex: '2147483647', display: 'block',
+    margin: '0', padding: '0', pointerEvents: 'auto'
+  });
+  // The script is loaded after DOM elements in index.html; support both cases.
+  (document.body || document.documentElement).appendChild(startupMask);
+  document.title = '\u200B';
+}
+
 function hasFullDrivePermission() {
   return !!readerApi.token;
 }
@@ -128,7 +308,11 @@ let readerState = {
     fontSize: 20,
     lineHeight: 1.9,
     contentWidth: 850,
-    brightness: 100
+    brightness: 100,
+    // Retain the last shared disguise stamp for ordinary preference writes.
+    [WEB_DISGUISE_REMOTE_FIELD]: webDisguiseLocalRecord.updatedAt
+      ? {active:webDisguiseLocalRecord.active, updatedAt:webDisguiseLocalRecord.updatedAt}
+      : undefined
   },
 
   lastOpenedBookId: null,
@@ -2449,6 +2633,8 @@ async function syncWebSettingsFromCloud({force=false}={}) {
   if (webSettingsPullInFlight) return webSettingsPullInFlight;
   const operation=(async()=>{
     const remote=await readerApi.getSettings('web');
+    observeCloudWebDisguise(remote.settings);
+    if (webDisguiseLocalRecord.pending) void publishWebDisguise();
     const pending=getPendingReaderSync();
     const hasPendingPrefs=!!(pending?.settingsChanged || pending?.lastOpenedChanged);
     const localIsNewer=hasPendingPrefs &&
@@ -2480,7 +2666,7 @@ async function syncWebSettingsFromCloud({force=false}={}) {
       const hasCustomSettings=Object.keys(defaults).some(key=>
         readerState.settings[key]!==defaults[key]);
       if (localIsNewer || hasCustomSettings || readerState.lastOpenedBookId || hasPendingPrefs) {
-        await readerApi.saveSettings('web',readerState.settings,readerState.lastOpenedBookId);
+        await saveWebSettingsPreservingDisguise(readerState.settings,readerState.lastOpenedBookId);
         if (hasPendingPrefs) {
           pending.settingsChanged=false;
           pending.lastOpenedChanged=false;
@@ -2561,7 +2747,7 @@ async function saveState(){
         }
       }
       if (pending.settingsChanged || pending.lastOpenedChanged) {
-        await readerApi.saveSettings('web',readerState.settings,readerState.lastOpenedBookId);
+        await saveWebSettingsPreservingDisguise(readerState.settings,readerState.lastOpenedBookId);
         webSettingsFetchedAt=Date.now();
       }
       const fresh=getPendingReaderSync();
@@ -2639,18 +2825,18 @@ function closeSettings() {
 ========================================================= */
 
 const ORIGINAL_DOCUMENT_TITLE =
-  document.title;
+  WEB_DISGUISE_ORIGINAL_TITLE;
 
-let disguiseMode = false;
-let disguiseOverlay = null;
+let disguiseMode = WEB_DISGUISE_AT_START;
+let disguiseOverlay = document.getElementById('disguiseOverlay');
 
 
 function createDisguiseOverlay() {
 
-  if (disguiseOverlay) {
-    return;
-  }
-
+  if (disguiseOverlay && disguiseOverlay.isConnected) return;
+  // Reuse the early startup mask instead of creating a duplicate element.
+  disguiseOverlay = document.getElementById('disguiseOverlay');
+  if (disguiseOverlay) return;
 
   disguiseOverlay =
     document.createElement(
@@ -2686,14 +2872,13 @@ function createDisguiseOverlay() {
 
 
 function setDisguiseMode(
-  enabled
+  enabled, {persist = true} = {}
 ) {
 
   createDisguiseOverlay();
 
-
-  disguiseMode =
-    enabled;
+  disguiseMode = !!enabled;
+  if (persist) recordWebDisguiseUserAction(disguiseMode);
 
 
   if (disguiseMode) {
@@ -2724,6 +2909,22 @@ function setDisguiseMode(
 
 }
 
+
+// Restore the persisted Ctrl+G state without writing unnecessary changes.
+// This runs before asynchronous book loading, so F5 never resets disguiseMode.
+if (disguiseMode) setDisguiseMode(true, {persist:false});
+
+// Existing website sessions on other PCs also pick up remote toggles.
+// The browser only polls while its page is visible and paired to the Worker.
+setInterval(() => {
+  if (!document.hidden && navigator.onLine && readerApi.token)
+    void refreshSharedWebDisguise();
+}, WEB_DISGUISE_POLL_MS);
+window.addEventListener('focus',()=>{void refreshSharedWebDisguise();});
+window.addEventListener('online',()=>{void refreshSharedWebDisguise();});
+document.addEventListener('visibilitychange',()=>{
+  if (!document.hidden) void refreshSharedWebDisguise();
+});
 
 function clearAutoDisguiseTimer() {
 
@@ -4344,12 +4545,12 @@ document.documentElement.dataset.readerBuild = 'v37-cloudflare-sync-errors';
   document.head.appendChild(style);
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=56").then(reg => {
+      navigator.serviceWorker.register("./sw.js?v=58").then(reg => {
         reg.update().catch(() => {});
         // 강제로 캐시를 삭제하지 않고 새 서비스 워커 활성화 후 한 번만 다시 읽습니다.
         navigator.serviceWorker.addEventListener('controllerchange', () => {
-          if (sessionStorage.getItem('reader-v56-volume-reset-done') !== '1') {
-            sessionStorage.setItem('reader-v56-volume-reset-done','1');
+          if (sessionStorage.getItem('reader-v58-shared-disguise-reload-done') !== '1') {
+            sessionStorage.setItem('reader-v58-shared-disguise-reload-done','1');
             location.reload();
           }
         });
@@ -5208,7 +5409,10 @@ window.addEventListener('pagehide',()=>{
   void fetch(WORKER_API_URL+'/api/settings/web',{
     method:'PUT',keepalive:true,cache:'no-store',
     headers:{'Authorization':'Bearer '+readerApi.token,'Content-Type':'application/json'},
-    body:JSON.stringify({settings:readerState.settings,lastOpenedBookId:readerState.lastOpenedBookId})
+    body:JSON.stringify({settings:{...readerState.settings,
+      ...(webDisguiseLocalRecord.updatedAt ? {[WEB_DISGUISE_REMOTE_FIELD]:{
+        active:webDisguiseLocalRecord.active,updatedAt:webDisguiseLocalRecord.updatedAt}} : {})},
+      lastOpenedBookId:readerState.lastOpenedBookId})
   }).catch(()=>{});
 });
 window.addEventListener('pageshow', () => {
