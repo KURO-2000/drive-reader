@@ -442,69 +442,52 @@ const mobileBookTitle =
 
 
 /* =========================================================
-   v60: PC 독서 화면에서 서재 '목록' 영역만 숨깁니다.
-   남기는 것: 📚 내 서재 (폴더 보기), ↓ 현재 책 오프라인 저장,
-              TXT/EPUB 목차, 읽기 설정과 나머지 조작 버튼 전부.
-   책을 닫고 서재 화면으로 돌아오면 목록을 다시 표시합니다.
+   v61: 중복된 구형 서재 목록을 PC 독서 사이드바에서 완전히 제거.
+   폴더/책 목록은 별도 "내 서재 (폴더 보기)" 화면에서만 생성합니다.
+   display:none으로 늦게 숨기는 방식이 아니므로 책을 열 때 반짝이지 않음.
+   유지: 서버 연결, 읽기 설정, 책 업로드, 내 서재 버튼,
+         오프라인 저장, TXT/EPUB 목차, 사이드바 접기/펴기.
 ========================================================= */
-(function initializeReadingSidebarStyle() {
-  if (document.getElementById('kuroReaderShelfListStyle')) return;
-  const style = document.createElement('style');
-  style.id = 'kuroReaderShelfListStyle';
-  style.textContent = `
-    #sidebar.kuro-reading-shelf-list-hidden [data-kuro-reader-shelf-list="1"] {
-      display: none !important;
-    }
-  `;
-  document.head.appendChild(style);
-})();
-
-function updateReadingSidebarVisibility() {
+function removeLegacyShelfFromSidebar() {
   if (!sidebar) return;
-  const hasVisibleBook = !!selectedBook &&
-    (!txtReader.classList.contains('hidden') ||
-     !epubReader.classList.contains('hidden'));
-  const shelfOverlayVisible = !!document.querySelector('#mobileBookshelf.is-visible');
-  const hideShelfList = hasVisibleBook && !shelfOverlayVisible;
 
-  // v59 used to hide every sibling of the TOC. This version only hides the
-  // actual shelf list/search/title, leaving all other reader controls alone.
-  for (const item of sidebar.querySelectorAll('[data-kuro-reader-shelf-section="1"]')) {
-    item.removeAttribute('data-kuro-reader-shelf-section');
-  }
-  for (const item of sidebar.querySelectorAll('[data-kuro-reader-shelf-list="1"]')) {
-    item.removeAttribute('data-kuro-reader-shelf-list');
-  }
+  // 정확히 "내 서재"인 구형 소제목만 제거합니다. "My Reader" 및
+  // 신규 "📚 내 서재 (폴더 보기)" 버튼에는 손대지 않습니다.
+  const headings = Array.from(sidebar.querySelectorAll('*'))
+    .filter(node => node.children.length === 0 &&
+      node.textContent.trim() === '내 서재');
 
-  const keepControls = [
-    tocSection, desktopOfflineButton, collapseSidebarBtn,
-    settingsBtnDesktop, document.getElementById('desktopShelfHomeBtn')
-  ].filter(Boolean);
-  function containsKeptControl(element) {
-    return keepControls.some(control =>
-      control === element || element.contains(control));
-  }
-  function markShelfPart(element) {
-    if (!element || !sidebar.contains(element) || containsKeptControl(element)) return;
-    // Suppress a wrapper only when it is dedicated to the same item.
-    // Never hide a panel containing a preserved button or the TOC.
+  function removeOwnSection(element) {
+    if (!element || !sidebar.contains(element)) return;
     let node = element;
+    // 입력창/목록만 감싸는 1자식 wrapper가 남아 빈 공간을 만들지 않게 제거.
     while (node.parentElement && node.parentElement !== sidebar &&
-           node.parentElement.children.length === 1 &&
-           !containsKeptControl(node.parentElement)) {
+           node.parentElement.children.length === 1) {
       node = node.parentElement;
     }
-    node.setAttribute('data-kuro-reader-shelf-list', '1');
+    let parent = node.parentElement;
+    node.remove();
+    // 필요 없는 빈 wrapper도 같이 치웁니다. 다른 컨트롤은 보존.
+    while (parent && parent !== sidebar && parent.children.length === 0 &&
+           !parent.textContent.trim()) {
+      const next = parent.parentElement;
+      parent.remove();
+      parent = next;
+    }
   }
 
-  markShelfPart(bookList);       // 새 폴더/새로고침 + 폴더/소설 목록
-  markShelfPart(bookSearch);     // 책 검색
-  // Keep the other section headings, such as '목록' and '읽기 설정'.
-  for (const heading of sidebar.querySelectorAll('h1,h2,h3,h4,h5,h6,.sidebar-title,.library-title')) {
-    if (heading.textContent.trim() === '내 서재') markShelfPart(heading);
-  }
-  sidebar.classList.toggle('kuro-reading-shelf-list-hidden', hideShelfList);
+  removeOwnSection(bookList);
+  removeOwnSection(bookSearch);
+  for (const heading of headings) removeOwnSection(heading);
 }
+
+// 이전 버전에서 호출하던 곳의 호환성 유지. 이미 제거된 경우 아무 일도 없음.
+function updateReadingSidebarVisibility() {
+  removeLegacyShelfFromSidebar();
+}
+
+// 비동기 파일 다운로드 및 TXT 분석이 시작되기 전에 동기적으로 제거합니다.
+removeLegacyShelfFromSidebar();
 
 /* =========================================================
    v28: 기기 연결 코드 한 번만 입력, 다음부터는 토큰으로 자동 연결.
@@ -664,47 +647,9 @@ async function loadBooks() {
 }
 
 function renderBooks() {
-  const keyword = bookSearch.value.trim().toLowerCase();
-  bookList.innerHTML = "";
-  const controls = document.createElement("div");
-  controls.className = "library-controls";
-  const makeBtn = (label, handler) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = label;
-    btn.className = "library-action";
-    btn.addEventListener("click", handler);
-    return btn;
-  };
-  controls.append(makeBtn("📁 새 폴더", createLibraryFolder), makeBtn("🔄 새로고침", () => runLibraryAction(loadBooks)));
-  const breadcrumb = document.createElement("div");
-  breadcrumb.className = "library-breadcrumb";
-  breadcrumb.append(makeBtn("📚 서재", () => openLibraryFolder(libraryFolderId, [])));
-  folderPath.forEach((part, i) => breadcrumb.append(makeBtn("› " + part.name, () => openLibraryFolder(part.id, folderPath.slice(0, i + 1)))));
-  bookList.append(controls, breadcrumb);
-  if (currentFolderId !== libraryFolderId) {
-    bookList.append(makeBtn("⬅ 상위 폴더", () => {
-      const parent = folderPath.slice(0, -1);
-      openLibraryFolder(parent.length ? parent[parent.length - 1].id : libraryFolderId, parent);
-    }));
-  }
-  folders.filter(f => f.name.toLowerCase().includes(keyword)).forEach(folder => {
-    const row = document.createElement("div"); row.className = "library-row";
-    const open = makeBtn("📁 " + folder.name, () => openLibraryFolder(folder.id, [...folderPath, {id:folder.id,name:folder.name}]));
-    open.classList.add("book-item");
-    const menu = makeBtn("⋯", () => showLibraryMenu(folder, true));
-    menu.setAttribute("aria-label", folder.name + " 관리");
-    row.append(open, menu); bookList.append(row);
-  });
-  books.filter(b => b.name.toLowerCase().includes(keyword)).forEach(book => {
-    const row = document.createElement("div"); row.className = "library-row";
-    const open = makeBtn("📖 " + book.name, () => openBook(book));
-    open.classList.add("book-item");
-    if (selectedBook && selectedBook.id === book.id) open.classList.add("active");
-    const menu = makeBtn("⋯", () => showLibraryMenu(book, false));
-    menu.setAttribute("aria-label", book.name + " 관리");
-    row.append(open, menu); bookList.append(row);
-  });
+  // v61: 사이드바에 구형 폴더/책 버튼을 다시 그리지 않습니다.
+  // 별도로 열리는 내 서재 화면(#mobileBookshelf)에만 목록을 표시.
+  // 이미 가져온 books/folders 배열은 모든 기능에서 그대로 사용.
   renderMobileBookshelf();
 }
 
@@ -996,7 +941,7 @@ async function openBook(book) {
   }
 
 
-  // v60: 책을 읽는 중에는 서재 검색/책 목록만 숨깁니다.
+  // v61: 기존 서재 목록은 중복 생성하지 않고 전용 서재 화면만 사용합니다.
   updateReadingSidebarVisibility();
 
   closeMobileMenu();
@@ -4615,7 +4560,7 @@ document.documentElement.dataset.readerBuild = 'v37-cloudflare-sync-errors';
   document.head.appendChild(style);
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=60").then(reg => {
+      navigator.serviceWorker.register("./sw.js?v=61").then(reg => {
         reg.update().catch(() => {});
         // 강제로 캐시를 삭제하지 않고 새 서비스 워커 활성화 후 한 번만 다시 읽습니다.
         navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -5176,34 +5121,16 @@ function updateOfflineSaveButtons() {
 }
 
 function renderOfflineOnlyBookList() {
-  const saved = readOfflineBookIndex();
+  // 오프라인 독서도 전용 내 서재 화면에서만 표시합니다.
   if (navigator.onLine && cloudReaderStateReady) return;
-  if (!saved.length) {
-    if (!navigator.onLine && bookList) bookList.textContent =
-      '오프라인에 저장한 책이 없습니다. 인터넷 연결 중에 책을 열고 「오프라인 저장」을 눌러 주세요.';
-    return;
-  }
+  const saved = readOfflineBookIndex();
   books = saved.map(x => ({id:x.id,name:x.name,mimeType:x.mimeType}));
   folders = [];
-  if (!bookList) return;
-  bookList.replaceChildren();
-  const status = document.createElement('div');
-  status.className = 'section-title';
-  status.textContent = '📥 오프라인 저장한 책 (' + saved.length + ')';
-  bookList.appendChild(status);
-  saved.forEach(book => {
-    const button = document.createElement('button');
-    button.className = 'book-item';
-    button.textContent = '📖 ' + book.name;
-    button.addEventListener('click', () => {
-      openBook(book).catch(error => alert('책을 열 수 없습니다: ' + error.message));
-    });
-    bookList.appendChild(button);
-  });
   if (loginStatus && !navigator.onLine) loginStatus.textContent =
     '오프라인 독서 · 읽던 위치는 이 기기에 저장됩니다';
   renderMobileBookshelf();
 }
+
 async function initializeOfflineReaderLibrary() {
   initializeOfflineDownloadButtons();
   if (!navigator.onLine || !libraryFolderId) renderOfflineOnlyBookList();
