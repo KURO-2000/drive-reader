@@ -442,18 +442,17 @@ const mobileBookTitle =
 
 
 /* =========================================================
-   v59: PC 웹 독서 화면에는 서재 목록 대신 목차만 표시합니다.
-   - 읽는 동안: 검색/폴더/책 목록/오프라인 저장 버튼 숨김
-   - 목차와 독립된 사이드바 접기 버튼은 유지
-   - 서재 화면에서는 원래 서재 목록 표시
-   - 서재/책/읽던 위치/오프라인 데이터는 변경하지 않음
+   v60: PC 독서 화면에서 서재 '목록' 영역만 숨깁니다.
+   남기는 것: 📚 내 서재 (폴더 보기), ↓ 현재 책 오프라인 저장,
+              TXT/EPUB 목차, 읽기 설정과 나머지 조작 버튼 전부.
+   책을 닫고 서재 화면으로 돌아오면 목록을 다시 표시합니다.
 ========================================================= */
 (function initializeReadingSidebarStyle() {
-  if (document.getElementById('kuroReaderTocOnlyStyle')) return;
+  if (document.getElementById('kuroReaderShelfListStyle')) return;
   const style = document.createElement('style');
-  style.id = 'kuroReaderTocOnlyStyle';
+  style.id = 'kuroReaderShelfListStyle';
   style.textContent = `
-    #sidebar.kuro-reading-toc-only [data-kuro-reader-shelf-section="1"] {
+    #sidebar.kuro-reading-shelf-list-hidden [data-kuro-reader-shelf-list="1"] {
       display: none !important;
     }
   `;
@@ -461,50 +460,50 @@ const mobileBookTitle =
 })();
 
 function updateReadingSidebarVisibility() {
-  if (!sidebar || !tocSection) return;
-  // Only activate after a TXT/EPUB book is actually visible. The bookshelf
-  // overlay restores the normal sidebar when the user returns to the shelf.
+  if (!sidebar) return;
   const hasVisibleBook = !!selectedBook &&
     (!txtReader.classList.contains('hidden') ||
      !epubReader.classList.contains('hidden'));
   const shelfOverlayVisible = !!document.querySelector('#mobileBookshelf.is-visible');
-  const showTocOnly = hasVisibleBook && !shelfOverlayVisible;
+  const hideShelfList = hasVisibleBook && !shelfOverlayVisible;
 
-  // Walk from the TOC to its sidebar ancestor. Hide only the siblings outside
-  // that path, even when the website wraps TOC in an extra container.
-  if (sidebar.contains(tocSection)) {
-    let keep = tocSection;
-    while (keep && keep !== sidebar) {
-      const parent = keep.parentElement;
-      if (!parent) break;
-      for (const child of parent.children) {
-        if (child === keep) {
-          child.removeAttribute('data-kuro-reader-shelf-section');
-          continue;
-        }
-        // Keep a separate sidebar-collapse control usable if one exists.
-        const isStandaloneCollapse = !!collapseSidebarBtn &&
-          (child === collapseSidebarBtn || child.contains(collapseSidebarBtn)) &&
-          !child.contains(bookList) && !child.contains(bookSearch);
-        if (isStandaloneCollapse) {
-          child.removeAttribute('data-kuro-reader-shelf-section');
-          continue;
-        }
-        child.setAttribute('data-kuro-reader-shelf-section', '1');
-      }
-      keep = parent;
-    }
-  } else {
-    // Defensive fallback for a different index.html/sidebar nesting.
-    for (const el of [bookSearch, bookList, desktopOfflineButton,
-                      document.getElementById('desktopShelfHomeBtn')]) {
-      if (el && sidebar.contains(el) && !el.contains(tocSection)) {
-        const item = el.parentElement === sidebar ? el : el;
-        item.setAttribute('data-kuro-reader-shelf-section', '1');
-      }
-    }
+  // v59 used to hide every sibling of the TOC. This version only hides the
+  // actual shelf list/search/title, leaving all other reader controls alone.
+  for (const item of sidebar.querySelectorAll('[data-kuro-reader-shelf-section="1"]')) {
+    item.removeAttribute('data-kuro-reader-shelf-section');
   }
-  sidebar.classList.toggle('kuro-reading-toc-only', showTocOnly);
+  for (const item of sidebar.querySelectorAll('[data-kuro-reader-shelf-list="1"]')) {
+    item.removeAttribute('data-kuro-reader-shelf-list');
+  }
+
+  const keepControls = [
+    tocSection, desktopOfflineButton, collapseSidebarBtn,
+    settingsBtnDesktop, document.getElementById('desktopShelfHomeBtn')
+  ].filter(Boolean);
+  function containsKeptControl(element) {
+    return keepControls.some(control =>
+      control === element || element.contains(control));
+  }
+  function markShelfPart(element) {
+    if (!element || !sidebar.contains(element) || containsKeptControl(element)) return;
+    // Suppress a wrapper only when it is dedicated to the same item.
+    // Never hide a panel containing a preserved button or the TOC.
+    let node = element;
+    while (node.parentElement && node.parentElement !== sidebar &&
+           node.parentElement.children.length === 1 &&
+           !containsKeptControl(node.parentElement)) {
+      node = node.parentElement;
+    }
+    node.setAttribute('data-kuro-reader-shelf-list', '1');
+  }
+
+  markShelfPart(bookList);       // 새 폴더/새로고침 + 폴더/소설 목록
+  markShelfPart(bookSearch);     // 책 검색
+  // Keep the other section headings, such as '목록' and '읽기 설정'.
+  for (const heading of sidebar.querySelectorAll('h1,h2,h3,h4,h5,h6,.sidebar-title,.library-title')) {
+    if (heading.textContent.trim() === '내 서재') markShelfPart(heading);
+  }
+  sidebar.classList.toggle('kuro-reading-shelf-list-hidden', hideShelfList);
 }
 
 /* =========================================================
@@ -997,7 +996,7 @@ async function openBook(book) {
   }
 
 
-  // v59: 책을 읽는 중에는 왼쪽 목차만 남깁니다.
+  // v60: 책을 읽는 중에는 서재 검색/책 목록만 숨깁니다.
   updateReadingSidebarVisibility();
 
   closeMobileMenu();
@@ -4616,7 +4615,7 @@ document.documentElement.dataset.readerBuild = 'v37-cloudflare-sync-errors';
   document.head.appendChild(style);
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=59").then(reg => {
+      navigator.serviceWorker.register("./sw.js?v=60").then(reg => {
         reg.update().catch(() => {});
         // 강제로 캐시를 삭제하지 않고 새 서비스 워커 활성화 후 한 번만 다시 읽습니다.
         navigator.serviceWorker.addEventListener('controllerchange', () => {
