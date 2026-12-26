@@ -440,6 +440,73 @@ const mobileBookTitle =
   document.getElementById("mobileBookTitle");
 
 
+
+/* =========================================================
+   v59: PC 웹 독서 화면에는 서재 목록 대신 목차만 표시합니다.
+   - 읽는 동안: 검색/폴더/책 목록/오프라인 저장 버튼 숨김
+   - 목차와 독립된 사이드바 접기 버튼은 유지
+   - 서재 화면에서는 원래 서재 목록 표시
+   - 서재/책/읽던 위치/오프라인 데이터는 변경하지 않음
+========================================================= */
+(function initializeReadingSidebarStyle() {
+  if (document.getElementById('kuroReaderTocOnlyStyle')) return;
+  const style = document.createElement('style');
+  style.id = 'kuroReaderTocOnlyStyle';
+  style.textContent = `
+    #sidebar.kuro-reading-toc-only [data-kuro-reader-shelf-section="1"] {
+      display: none !important;
+    }
+  `;
+  document.head.appendChild(style);
+})();
+
+function updateReadingSidebarVisibility() {
+  if (!sidebar || !tocSection) return;
+  // Only activate after a TXT/EPUB book is actually visible. The bookshelf
+  // overlay restores the normal sidebar when the user returns to the shelf.
+  const hasVisibleBook = !!selectedBook &&
+    (!txtReader.classList.contains('hidden') ||
+     !epubReader.classList.contains('hidden'));
+  const shelfOverlayVisible = !!document.querySelector('#mobileBookshelf.is-visible');
+  const showTocOnly = hasVisibleBook && !shelfOverlayVisible;
+
+  // Walk from the TOC to its sidebar ancestor. Hide only the siblings outside
+  // that path, even when the website wraps TOC in an extra container.
+  if (sidebar.contains(tocSection)) {
+    let keep = tocSection;
+    while (keep && keep !== sidebar) {
+      const parent = keep.parentElement;
+      if (!parent) break;
+      for (const child of parent.children) {
+        if (child === keep) {
+          child.removeAttribute('data-kuro-reader-shelf-section');
+          continue;
+        }
+        // Keep a separate sidebar-collapse control usable if one exists.
+        const isStandaloneCollapse = !!collapseSidebarBtn &&
+          (child === collapseSidebarBtn || child.contains(collapseSidebarBtn)) &&
+          !child.contains(bookList) && !child.contains(bookSearch);
+        if (isStandaloneCollapse) {
+          child.removeAttribute('data-kuro-reader-shelf-section');
+          continue;
+        }
+        child.setAttribute('data-kuro-reader-shelf-section', '1');
+      }
+      keep = parent;
+    }
+  } else {
+    // Defensive fallback for a different index.html/sidebar nesting.
+    for (const el of [bookSearch, bookList, desktopOfflineButton,
+                      document.getElementById('desktopShelfHomeBtn')]) {
+      if (el && sidebar.contains(el) && !el.contains(tocSection)) {
+        const item = el.parentElement === sidebar ? el : el;
+        item.setAttribute('data-kuro-reader-shelf-section', '1');
+      }
+    }
+  }
+  sidebar.classList.toggle('kuro-reading-toc-only', showTocOnly);
+}
+
 /* =========================================================
    v28: 기기 연결 코드 한 번만 입력, 다음부터는 토큰으로 자동 연결.
    PC 시크릿 창은 종료되면 로컬 토큰이 사라질 수 있습니다.
@@ -756,6 +823,7 @@ async function driveMoveToTrash(item, isFolder) {
       txtReader.classList.add('hidden');
       epubReader.classList.add('hidden');
       emptyScreen.classList.remove('hidden');
+      updateReadingSidebarVisibility();
       updateOfflineSaveButtons();
     }
     await loadBooks();
@@ -928,6 +996,9 @@ async function openBook(book) {
 
   }
 
+
+  // v59: 책을 읽는 중에는 왼쪽 목차만 남깁니다.
+  updateReadingSidebarVisibility();
 
   closeMobileMenu();
 
@@ -4545,7 +4616,7 @@ document.documentElement.dataset.readerBuild = 'v37-cloudflare-sync-errors';
   document.head.appendChild(style);
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=58").then(reg => {
+      navigator.serviceWorker.register("./sw.js?v=59").then(reg => {
         reg.update().catch(() => {});
         // 강제로 캐시를 삭제하지 않고 새 서비스 워커 활성화 후 한 번만 다시 읽습니다.
         navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -5089,6 +5160,7 @@ function initializeOfflineDownloadButtons() {
   desktopOfflineButton.addEventListener('click', saveCurrentBookOffline);
   if (tocSection?.parentElement === sidebar) sidebar.insertBefore(desktopOfflineButton, tocSection);
   else sidebar.appendChild(desktopOfflineButton);
+  updateReadingSidebarVisibility();
   updateOfflineSaveButtons();
 }
 function updateOfflineSaveButtons() {
@@ -5729,6 +5801,7 @@ function initializeDesktopShelfReturnButtons() {
   const style = document.createElement('style');
   style.textContent = '@media(max-width:800px){#desktopShelfHomeBtn,#desktopShelfShortcut{display:none!important}}';
   document.head.appendChild(style);
+  updateReadingSidebarVisibility();
 }
 
 function createMobileBookshelf() {
@@ -5875,6 +5948,7 @@ function hideMobileBookshelf() {
   if (!mobileShelfRoot) return;
   mobileShelfIsOpen = false;
   mobileShelfRoot.classList.remove('is-visible');
+  updateReadingSidebarVisibility();
 }
 
 function showMobileBookshelf({fromHistory = false} = {}) {
@@ -5901,6 +5975,7 @@ function showMobileBookshelf({fromHistory = false} = {}) {
 
   mobileShelfIsOpen = true;
   mobileShelfRoot.classList.add('is-visible');
+  updateReadingSidebarVisibility();
   closeMobileMenu();
   renderMobileBookshelf();
   // 서재 복귀는 책을 다시 다운로드하거나 TXT를 재분석하지 않습니다.
